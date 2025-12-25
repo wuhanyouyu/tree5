@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Christmas Magic - Debug Version</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700&display=swap" rel="stylesheet">
+    <style>
+        :root { --gold: #d4af37; --cream: #fceea7; }
+        body { margin: 0; background: #000; color: white; font-family: 'Cinzel', serif; overflow: hidden; user-select: none; }
+        canvas { display: block; }
+
+        /* Loader */
+        #loader {
+            position: fixed; inset: 0; background: #000;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            z-index: 1000; transition: opacity 0.8s ease;
+        }
+        .spinner {
+            width: 40px; height: 40px; border: 2px solid rgba(212, 175, 55, 0.1);
+            border-top: 2px solid var(--gold); border-radius: 50%; animation: spin 1s linear infinite;
+        }
+        #status { margin-top: 20px; color: var(--gold); font-size: 11px; letter-spacing: 2px; }
+        #start-btn {
+            display: none; margin-top: 25px; background: none; border: 1px solid var(--gold);
+            color: var(--gold); padding: 12px 35px; cursor: pointer; font-family: 'Cinzel';
+            transition: 0.3s; letter-spacing: 2px;
+        }
+        #start-btn:hover { background: var(--gold); color: #000; box-shadow: 0 0 20px var(--gold); }
+
+        /* UI */
+        .ui { position: fixed; inset: 0; pointer-events: none; z-index: 100; transition: opacity 0.5s; }
+        .ui-hidden { opacity: 0; }
+        h1 {
+            position: absolute; top: 6%; width: 100%; text-align: center; font-size: 45px; margin: 0;
+            background: linear-gradient(to bottom, #fff, var(--gold));
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            filter: drop-shadow(0 0 15px rgba(212, 175, 55, 0.4));
+        }
+        .controls { position: absolute; bottom: 8%; left: 50%; transform: translateX(-50%); text-align: center; pointer-events: auto; }
+        .btn-upload {
+            background: rgba(255,255,255,0.05); backdrop-filter: blur(10px);
+            border: 1px solid var(--gold); color: var(--gold); padding: 10px 25px;
+            font-family: 'Cinzel'; cursor: pointer; transition: 0.3s;
+        }
+        .mode-info { margin-top: 10px; font-size: 10px; color: var(--gold); opacity: 0.8; letter-spacing: 1px; }
+
+        /* DEBUG VIDEO & CANVAS */
+        #debug-video-container {
+            position: fixed; top: 10px; left: 10px; width: 240px; height: 180px;
+            background: rgba(0,0,0,0.5); border: 1px solid rgba(212, 175, 55, 0.5);
+            z-index: 101; opacity: 1; /* 始终可见 */
+        }
+        #webcam-debug { transform: scaleX(-1); width: 100%; height: 100%; object-fit: cover; position: absolute; }
+        #hand-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="loader">
+        <div class="spinner" id="spinner"></div>
+        <p id="status">INITIATING VISUAL SYSTEMS...</p>
+        <button id="start-btn">ENTER MAGIC</button>
+    </div>
+
+    <div class="ui" id="ui">
+        <h1>Merry Christmas</h1>
+        <div class="controls">
+            <button class="btn-upload" onclick="document.getElementById('file-input').click()">ADD MEMORY</button>
+            <div class="mode-info" id="mode-text">MOUSE CONTROL ACTIVE</div>
+            <input type="file" id="file-input" hidden accept="image/*">
+        </div>
+    </div>
+
+    <div id="debug-video-container">
+        <video id="webcam-debug" autoplay playsinline></video>
+        <canvas id="hand-canvas"></canvas>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- 核心配置 ---
+        const STATE = { mode: 'MOUSE', rot: { x: 0, y: 0 }, aiActive: false, focusedPhoto: null };
+        let particles = [], audioManager, handLandmarker;
+
+        // --- 渲染设置 ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 5, 45);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ReinhardToneMapping;
+        renderer.toneMappingExposure = 2.0;
+        document.body.appendChild(renderer.domElement);
+
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        composer.addPass(new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.6, 0.4, 0.85));
+
+        const mainGroup = new THREE.Group();
+        scene.add(mainGroup);
+
+        // 灯光
+        scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+        const pLight = new THREE.PointLight(0xd4af37, 1000); pLight.position.set(0, 10, 5); scene.add(pLight);
+
+        // --- 纯代码圣诞树 (程序化生成) ---
+        function initProceduralTree() {
+            const count = 2000;
+            const pGeo = new THREE.IcosahedronGeometry(0.18, 0);
+            const pMat = new THREE.MeshStandardMaterial({ color: 0xfceea7, emissive: 0xd4af37, emissiveIntensity: 2 });
+
+            for (let i = 0; i < count; i++) {
+                const mesh = new THREE.Mesh(pGeo, pMat);
+                const id = i / count;
+                const p = {
+                    mesh, id, target: new THREE.Vector3(), type: 'DECOR',
+                    update() {
+                        this.mesh.position.lerp(this.target, 0.05);
+                        if (STATE.mode === 'TREE') {
+                            const r = 16 * (1 - this.id);
+                            const angle = this.id * Math.PI * 60 + Date.now() * 0.0008;
+                            this.target.set(Math.cos(angle) * r, this.id * 32 - 16, Math.sin(angle) * r);
+                        } else { // SCATTER 或 MOUSE
+                            const r = 25, a = this.id * 100;
+                            this.target.set(Math.cos(a) * r, Math.sin(this.id * 200) * r, Math.sin(a) * r);
+                        }
+                        if (STATE.mode === 'FOCUS' && this === STATE.focusedPhoto) {
+                            this.target.set(0, 2, 35); this.mesh.scale.lerp(new THREE.Vector3(4.5, 4.5, 4.5), 0.1);
+                        } else {
+                            const s = (this.type === 'PHOTO' && STATE.mode !== 'FOCUS') ? 1.5 : 1.0;
+                            this.mesh.scale.lerp(new THREE.Vector3(s, s, s), 0.1);
+                        }
+                    }
+                };
+                particles.push(p); mainGroup.add(mesh);
+            }
+        }
+
+        function addPhoto(texture) {
+            const group = new THREE.Group();
+            const photo = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.MeshBasicMaterial({ map: texture, side: 2 }));
+            const frame = new THREE.Mesh(new THREE.BoxGeometry(4.2, 4.2, 0.15), new THREE.MeshStandardMaterial({ color: 0xd4af37, metalness: 0.8 }));
+            frame.position.z = -0.1; group.add(photo, frame);
+            const p = {
+                mesh: group, id: Math.random(), type: 'PHOTO', target: new THREE.Vector3(),
+                update: particles[0].update // Re-use update logic
+            };
+            particles.push(p); mainGroup.add(group);
+        }
+
+        // --- 音频管理 ---
+        class AudioManager {
+            constructor() {
+                this.listener = new THREE.AudioListener(); camera.add(this.listener);
+                this.bgm = new THREE.Audio(this.listener); this.sfx = new THREE.Audio(this.listener);
+            }
+            async load() {
+                const loader = new THREE.AudioLoader();
+                const [b, s] = await Promise.all([
+                    loader.loadAsync('https://cdn.pixabay.com/audio/2022/11/22/audio_1170bc560d.mp3'),
+                    loader.loadAsync('https://threejs.org/examples/sounds/376737__recreationofanon__ui-confirm-beam.mp3')
+                ]);
+                this.bgm.setBuffer(b); this.bgm.setLoop(true); this.bgm.setVolume(0.3);
+                this.sfx.setBuffer(s); this.sfx.setVolume(0.5);
+            }
+        }
+
+        // --- 鼠标交互 (AI 降级) ---
+        window.onmousemove = (e) => {
+            if (!STATE.aiActive) {
+                STATE.rot.y = (e.clientX / window.innerWidth - 0.5) * 4;
+                STATE.rot.x = (e.clientY / window.innerHeight - 0.5) * 2;
+                if (STATE.mode !== 'MOUSE') { // 如果 AI 失效，强制切换到 MOUSE 模式
+                    STATE.mode = 'MOUSE';
+                    document.getElementById('mode-text').innerText = "MOUSE CONTROL ACTIVE";
+                }
+            }
+        };
+
+        // --- 主启动序列 ---
+        (async () => {
+            initProceduralTree();
+            audioManager = new AudioManager();
+            
+            // 添加初始提示照片
+            const cv = document.createElement('canvas'); cv.width=512; cv.height=512;
+            const ctx = cv.getContext('2d'); ctx.fillStyle='#111'; ctx.fillRect(0,0,512,512);
+            ctx.fillStyle='#d4af37'; ctx.font='bold 42px Cinzel'; ctx.textAlign='center'; ctx.fillText('JOYEUX NOËL', 256, 256);
+            addPhoto(new THREE.CanvasTexture(cv));
+
+            try {
+                await audioManager.load();
+                document.getElementById('status').innerText = 'AUDIO READY. ATTEMPTING AI...';
+            } catch(e) { 
+                document.getElementById('status').innerText = 'AUDIO FAILED. CONTINUING...';
+            }
+
+            document.getElementById('spinner').style.display = 'none';
+            const btn = document.getElementById('start-btn');
+            btn.style.display = 'block';
+            
+            btn.onclick = () => {
+                try { audioManager.bgm.play(); } catch(e){}
+                document.getElementById('loader').style.opacity = '0';
+                setTimeout(() => { document.getElementById('loader').remove(); initAI(); }, 600);
+                animate();
+            };
+        })();
+
+        // --- AI 手势识别 (调试增强) ---
+        const videoElement = document.getElementById('webcam-debug');
+        const canvasElement = document.getElementById('hand-canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+
+        const connections = HandLandmarker.HAND_CONNECTIONS; // 骨架连接
+
+        async function initAI() {
+            try {
+                // 确保 canvas 尺寸与 video 匹配
+                videoElement.onloadedmetadata = () => {
+                    canvasElement.width = videoElement.videoWidth;
+                    canvasElement.height = videoElement.videoHeight;
+                };
+
+                const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+                handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`, delegate: "GPU" },
+                    runningMode: "VIDEO",
+                    numHands: 1 // 仅检测一只手
+                });
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                videoElement.srcObject = stream; // 将流分配给调试视频元素
+                STATE.aiActive = true;
+                document.getElementById('mode-text').innerText = "HAND GESTURE ACTIVE";
+                detectHand();
+            } catch(e) {
+                console.error("AI Initialization failed:", e);
+                document.getElementById('mode-text').innerText = "AI FAILED. MOUSE CONTROL ACTIVE";
+                // 即使 AI 失败，也确保 mode 是 MOUSE
+                if (STATE.mode !== 'MOUSE') STATE.mode = 'MOUSE';
+            }
+        }
+
+        function drawLandmarks(landmarks) {
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            if (!landmarks || landmarks.length === 0) return;
+
+            const draw = (point, color = 'red', radius = 3) => {
+                canvasCtx.beginPath();
+                canvasCtx.arc(point.x * canvasElement.width, point.y * canvasElement.height, radius, 0, 2 * Math.PI);
+                canvasCtx.fillStyle = color;
+                canvasCtx.fill();
+            };
+
+            const drawLine = (start, end, color = 'green', width = 2) => {
+                canvasCtx.beginPath();
+                canvasCtx.moveTo(start.x * canvasElement.width, start.y * canvasElement.height);
+                canvasCtx.lineTo(end.x * canvasElement.width, end.y * canvasElement.height);
+                canvasCtx.strokeStyle = color;
+                canvasCtx.lineWidth = width;
+                canvasCtx.stroke();
+            };
+
+            landmarks.forEach((lm) => {
+                // 绘制连接线
+                connections.forEach(connection => {
+                    drawLine(lm[connection[0]], lm[connection[1]]);
+                });
+                // 绘制关键点
+                lm.forEach(point => draw(point));
+            });
+        }
+
+        function detectHand() {
+            if (!STATE.aiActive || !handLandmarker) {
+                requestAnimationFrame(detectHand);
+                return;
+            }
+
+            // MediaPipe 期望的视频元素尺寸
+            canvasElement.width = videoElement.videoWidth;
+            canvasElement.height = videoElement.videoHeight;
+            
+            const results = handLandmarker.detectForVideo(videoElement, performance.now());
+            
+            drawLandmarks(results.landmarks); // 绘制骨架
+
+            if (results.landmarks?.length > 0) {
+                const lm = results.landmarks[0];
+                STATE.rot.y = (lm[9].x - 0.5) * 3; STATE.rot.x = (lm[9].y - 0.5) * 2;
+                const d = (a, b) => Math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y);
+                const isPinch = d(4, 8) < 0.04;
+                const spread = [8, 12, 16, 20].reduce((s, i) => s + d(i, 0), 0) / 4;
+
+                let nextMode = spread > 0.35 ? 'SCATTER' : 'TREE';
+                if (isPinch) nextMode = 'FOCUS';
+                
+                if (nextMode !== STATE.mode) {
+                    STATE.mode = nextMode;
+                    document.getElementById('mode-text').innerText = `MODE: ${nextMode.toUpperCase()}`;
+                    if(audioManager.sfx.isPlaying) audioManager.sfx.stop();
+                    audioManager.sfx.setDetune(nextMode === 'TREE' ? 0 : (nextMode === 'FOCUS' ? 900 : -600));
+                    audioManager.sfx.play();
+                }
+            } else if (STATE.aiActive && STATE.mode !== 'MOUSE') { // AI 激活但没检测到手，回退到 TREE 模式
+                STATE.mode = 'TREE'; // 默认回退到 TREE 模式
+                document.getElementById('mode-text').innerText = `MODE: TREE (NO HAND DETECTED)`;
+            }
+            requestAnimationFrame(detectHand);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            particles.forEach(p => p.update());
+            mainGroup.rotation.y = THREE.MathUtils.lerp(mainGroup.rotation.y, STATE.rot.y, 0.05);
+            mainGroup.rotation.x = THREE.MathUtils.lerp(mainGroup.rotation.x, STATE.rot.x, 0.05);
+            composer.render();
+        }
+
+        window.onresize = () => {
+            camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight); composer.setSize(window.innerWidth, window.innerHeight);
+        };
+        window.onkeydown = e => e.key.toLowerCase()==='h' && document.getElementById('ui').classList.toggle('ui-hidden');
+        document.getElementById('file-input').onchange = e => {
+            const f = e.target.files[0];
+            if(f) {
+                const r = new FileReader();
+                r.onload = ev => new THREE.TextureLoader().load(ev.target.result, t => { t.colorSpace = THREE.SRGBColorSpace; addPhoto(t); });
+                r.readAsDataURL(f);
+            }
+        };
+    </script>
+</body>
+</html>
